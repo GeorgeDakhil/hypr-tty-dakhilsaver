@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_CLASS="org.hypr_tty_dakhilsaver"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUNNER="${DAKHILSAVER_RUNNER:-$SCRIPT_DIR/dakhilsaver-run}"
+LOG_FILE="${DAKHILSAVER_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/hypr-tty-dakhilsaver/dakhilsaver.log}"
+
+if pgrep -f "$APP_CLASS" >/dev/null 2>&1; then
+  exit 0
+fi
+
+log() {
+  mkdir -p "$(dirname "$LOG_FILE")"
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+regex_escape() {
+  sed 's/[][(){}.^$*+?|\\]/\\&/g' <<< "$1"
+}
+
+pick_terminal() {
+  if [[ -n "${DAKHILSAVER_TERMINAL:-}" ]]; then
+    echo "$DAKHILSAVER_TERMINAL"
+    return
+  fi
+
+  for terminal in ghostty kitty alacritty foot; do
+    if command -v "$terminal" >/dev/null 2>&1; then
+      echo "$terminal"
+      return
+    fi
+  done
+
+  if command -v xdg-terminal-exec >/dev/null 2>&1; then
+    xdg-terminal-exec --print-id 2>/dev/null || true
+  fi
+}
+
+launch_for_terminal() {
+  local terminal="$1"
+  local use_hypr_dispatch="${2:-false}"
+  local monitor="${3:-}"
+  local instance_class="$APP_CLASS"
+  local -a command
+
+  if [[ -n "$monitor" ]]; then
+    instance_class="${APP_CLASS}.${monitor//[^A-Za-z0-9_]/_}"
+  fi
+
+  case "$terminal" in
+    *ghostty*|ghostty)
+      command=(ghostty "--class=$instance_class" --font-size=18 -e "$RUNNER")
+      ;;
+    *kitty*|kitty)
+      command=(kitty --class "$instance_class" --override font_size=18 --override window_padding_width=0 -e "$RUNNER")
+      ;;
+    *Alacritty*|*alacritty*|alacritty)
+      command=(alacritty --class "$instance_class,$instance_class" -e "$RUNNER")
+      ;;
+    *foot*|foot)
+      command=(foot "--app-id=$instance_class" -e "$RUNNER")
+      ;;
+    *)
+      echo "dakhilsaver: install one of ghostty, kitty, alacritty, or foot." >&2
+      exit 1
+      ;;
+  esac
+
+  if [[ "$use_hypr_dispatch" == "true" ]] && command -v hyprctl >/dev/null 2>&1; then
+    log "launch monitor=${monitor:-current} terminal=$terminal dispatch=true class=$instance_class"
+    if [[ -n "$monitor" ]]; then
+      hyprctl keyword windowrule "monitor $monitor, match:class ^($instance_class)$" >/dev/null 2>&1 || true
+    fi
+    hyprctl dispatch exec -- "${command[*]}" >/dev/null 2>&1 || "${command[@]}" >/dev/null 2>&1 &
+  else
+    log "launch monitor=${monitor:-current} terminal=$terminal dispatch=false class=$instance_class"
+    "${command[@]}" >/dev/null 2>&1 &
+  fi
+}
+
+wait_for_window_class() {
+  local class="$1"
+  local escaped_class
+  local attempt
+
+  escaped_class="$(regex_escape "$class")"
+
+  for attempt in {1..20}; do
+    if hyprctl clients -j 2>/dev/null | jq -e ".[] | select(.class == \"$class\")" >/dev/null 2>&1; then
+      hyprctl dispatch focuswindow "class:^($escaped_class)$" >/dev/null 2>&1 || true
+      hyprctl dispatch fullscreen 0 >/dev/null 2>&1 || true
+      log "fullscreen applied class=$class"
+      return 0
+    fi
+    sleep 0.1
+  done
+
+  log "fullscreen skipped; class not found class=$class"
+  return 1
+}
+
+hypr_monitors() {
+  local monitors
+
+  if ! command -v hyprctl >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+    return 1
+  fi
+
+  monitors="$(hyprctl monitors -j 2>/dev/null || true)"
+  if [[ "$monitors" != \[* ]]; then
+    return 1
+  fi
+
+  jq -e . >/dev/null 2>&1 <<< "$monitors" || return 1
+  jq -r '.[].name' <<< "$monitors"
+}
+
+terminal="$(pick_terminal)"
+
+if [[ -z "$terminal" ]]; then
+  echo "dakhilsaver: no supported terminal found." >&2
+  exit 1
+fi
+
+if mapfile -t monitors < <(hypr_monitors) && [[ "${#monitors[@]}" -gt 0 ]]; then
+  focused_monitor="$(hyprctl monitors -j | jq -r '.[] | select(.focused == true).name' 2>/dev/null || true)"
+  log "detected monitors: ${monitors[*]}"
+
+  for monitor in "${monitors[@]}"; do
+    [[ -z "$monitor" ]] && continue
+    hyprctl dispatch focusmonitor "$monitor" >/dev/null 2>&1 || true
+    sleep 0.35
+    launch_for_terminal "$terminal" true "$monitor"
+    wait_for_window_class "${APP_CLASS}.${monitor//[^A-Za-z0-9_]/_}" || true
+    sleep 0.35
+  done
+
+  if [[ -n "$focused_monitor" ]]; then
+    hyprctl dispatch focusmonitor "$focused_monitor" >/dev/null 2>&1 || true
+  fi
+else
+  log "hypr monitors unavailable; using single-window fallback"
+  launch_for_terminal "$terminal"
+fi

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_CLASS_PREFIX="org.hypr_tty_dakhilsaver"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+TEXT_FILE="${DAKHILSAVER_TEXT_FILE:-$CONFIG_HOME/hypr-tty-dakhilsaver/screensaver.txt}"
+VENV_TTE="$DATA_HOME/hypr-tty-dakhilsaver/venv/bin/tte"
+
+find_tte() {
+  if [[ -n "${DAKHILSAVER_TTE:-}" && -x "${DAKHILSAVER_TTE:-}" ]]; then
+    echo "$DAKHILSAVER_TTE"
+  elif command -v tte >/dev/null 2>&1; then
+    command -v tte
+  elif [[ -x "$VENV_TTE" ]]; then
+    echo "$VENV_TTE"
+  else
+    return 1
+  fi
+}
+
+exit_screensaver() {
+  hyprctl keyword cursor:invisible false >/dev/null 2>&1 || true
+  pkill -x tte >/dev/null 2>&1 || true
+  pkill -f "$APP_CLASS_PREFIX" >/dev/null 2>&1 || true
+  exit 0
+}
+
+trap exit_screensaver SIGINT SIGTERM SIGHUP SIGQUIT
+
+tte_bin="$(find_tte)" || {
+  echo "dakhilsaver-run: tte was not found. Run ./install.sh from the project directory." >&2
+  sleep 4
+  exit 1
+}
+
+if [[ ! -f "$TEXT_FILE" ]]; then
+  mkdir -p "$(dirname "$TEXT_FILE")"
+  printf 'DAKHIL\nSAVER\n' > "$TEXT_FILE"
+fi
+
+printf '\033]11;rgb:00/00/00\007'
+hyprctl keyword cursor:invisible true >/dev/null 2>&1 || true
+tty_name="$(tty 2>/dev/null || true)"
+
+while true; do
+  "$tte_bin" -i "$TEXT_FILE" \
+    --frame-rate 120 \
+    --canvas-width 0 \
+    --canvas-height 0 \
+    --reuse-canvas \
+    --anchor-canvas c \
+    --anchor-text c \
+    --random-effect \
+    --no-eol \
+    --no-restore-cursor &
+
+  while pgrep -t "${tty_name#/dev/}" -x tte >/dev/null 2>&1; do
+    if read -r -t 1; then
+      exit_screensaver
+    fi
+  done
+done
